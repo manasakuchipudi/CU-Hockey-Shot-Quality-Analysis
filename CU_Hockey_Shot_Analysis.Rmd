@@ -1,0 +1,557 @@
+---
+title: "Predicting High-Danger Shots in CU Men's D2 Hockey"
+author: "Manasa Kuchipudi"
+date: "December 2026"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  html_document:
+    toc: true
+    toc_depth: 2
+    df_print: paged
+---
+
+# Research Question and Data Source
+
+Can the puck-management events leading up to a CU Men's D2 Hockey shot help predict whether that shot is classified as high danger? This is primarily a **predictive** project: the goal is to evaluate performance on games not used to fit the model, not to claim that any event causes a high-danger shot.
+
+The raw data were collected through CU Men's D2 Hockey's game-event tracking workflow, using a platform developed by a team player and event records tracked and reviewed by analytics interns. Each original row is one recorded event, such as a shot, takeaway, giveaway, zone entry, or zone exit. Manual recording makes the data relevant to the team but also introduces possible missing or inconsistent event timing and classifications. The original data include 3,981 event rows from 11 games. A shot-level dataset is constructed below; the **unit of analysis is one recorded CU shot or goal**, not an entire game or possession.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, warning=FALSE, message=FALSE,
+                      fig.width=8, fig.height=4.7, dpi=130)
+```
+
+## Packages and Reproducible Import
+
+The CSV must be in the **same folder** as this `.Rmd` file. Install the packages once, if needed: `install.packages(c("tidyverse", "pROC", "car", "knitr", "rmarkdown"))`. All data processing below is performed from the raw CSV rather than from objects saved in an R session.
+
+```{r load-packages}
+library(tidyverse)
+library(pROC)
+library(car)
+library(knitr)
+
+# The first chart keeps the original blue/red high- vs lower-danger colors.
+color_high <- "#CB5265"
+color_low <- "#527EAB"
+# All remaining charts use shades of pink and neutral reference lines.
+pink <- "#D66B9A"
+pink_dark <- "#A83C72"
+pink_light <- "#F1BDD4"
+pink_palette <- c("#A83C72", "#D66B9A", "#E8A2C1", "#F6D5E5", "#7E2E58")
+
+source_file <- "CU_Hockey_Combined_Events_11_Games.csv"
+if (!file.exists(source_file)) {
+  stop("Place CU_Hockey_Combined_Events_11_Games.csv in the same folder as this Rmd file.")
+}
+
+# Important: read Time as a character, so '14:58' cannot become a date/time.
+hockey_raw <- readr::read_csv(
+  source_file,
+  col_types = cols(.default = col_character()),
+  show_col_types = FALSE
+)
+
+glimpse(hockey_raw)
+cat("Original events:", nrow(hockey_raw), "\n")
+cat("Original games:", n_distinct(hockey_raw$Game), "\n")
+```
+
+# Data Cleaning and Feature Engineering
+
+The response is `High_Danger`: **1** for shots rated A or A+ and **0** for shots rated B or C in the source data. The four primary numeric predictors count CU takeaways, giveaways, zone entries, and zone exits within the **30 seconds before** each shot. `Time` is used only to construct these predictors; it is **not included as a model predictor**. Because the hockey game clock counts down, a preceding event has a *larger* time-remaining value than the shot.
+
+## Build the Shot-Level Dataset
+
+```{r clean-events}
+events <- hockey_raw %>%
+  mutate(
+    across(where(is.character), ~ na_if(trimws(.x), "")),
+    Period_Num = case_when(
+      Period == "1ST" ~ 1L,
+      Period == "2ND" ~ 2L,
+      Period == "3RD" ~ 3L,
+      Period %in% c("OT", "4TH") ~ 4L,
+      TRUE ~ NA_integer_
+    ),
+    Clock_Seconds = 60 * suppressWarnings(
+      as.numeric(stringr::str_extract(Time, "^\\d+"))) +
+      suppressWarnings(as.numeric(stringr::str_extract(Time, "(?<=:)\\d{2}$"))),
+    Danger = stringr::str_extract(Detail, "A\\+ danger|A danger|B danger|C danger"),
+    Danger = stringr::str_remove(Danger, " danger")
+  )
+
+shots_all <- events %>%
+  filter(Team == "CU", Event %in% c("Shot", "Goal"), !is.na(Danger)) %>%
+  mutate(High_Danger = as.integer(Danger %in% c("A", "A+")))
+
+shot_timed <- shots_all %>%
+  filter(!is.na(Period_Num), !is.na(Clock_Seconds),
+         Clock_Seconds > 0, Clock_Seconds < 1200) %>%
+  mutate(Shot_ID = row_number())
+
+puck_events <- events %>%
+  filter(Team == "CU",
+         Event %in% c("Takeaway", "Giveaway", "Zone entry", "Zone exit"),
+         !is.na(Period_Num), !is.na(Clock_Seconds),
+         Clock_Seconds > 0, Clock_Seconds < 1200) %>%
+  transmute(Game, Period_Num, Event_Time = Clock_Seconds,
+            Puck_Event = Event)
+
+cleaning_summary <- tibble(
+  Stage = c("Original game events", "Classified CU shots/goals",
+            "Excluded due to timing", "Usable shots", "Games represented"),
+  Count = c(nrow(hockey_raw), nrow(shots_all),
+            nrow(shots_all)-nrow(shot_timed), nrow(shot_timed),
+            n_distinct(shot_timed$Game))
+)
+kable(cleaning_summary, caption = "Cleaning and sample definition")
+```
+
+## Count Events Preceding Each Shot
+
+Events are matched by **game and period**, then limited to the preceding 30 seconds. Events exactly at the same recorded second as the shot are excluded because their order cannot be established reliably. Missing preceding events are counted as zero **recorded** events, not proof that no such event occurred in the real game.
+
+```{r feature-engineering}
+preceding_events <- shot_timed %>%
+  transmute(Shot_ID, Game, Period_Num, Shot_Time = Clock_Seconds) %>%
+  left_join(puck_events, by = c("Game", "Period_Num"),
+            relationship = "many-to-many") %>%
+  filter(Event_Time > Shot_Time, Event_Time <= Shot_Time + 30)
+
+event_counts <- preceding_events %>%
+  group_by(Shot_ID) %>%
+  summarise(
+    Takeaways_30 = sum(Puck_Event == "Takeaway"),
+    Giveaways_30 = sum(Puck_Event == "Giveaway"),
+    Entries_30 = sum(Puck_Event == "Zone entry"),
+    Exits_30 = sum(Puck_Event == "Zone exit"),
+    .groups = "drop"
+  )
+
+shot_model <- shot_timed %>%
+  left_join(event_counts, by = "Shot_ID") %>%
+  mutate(
+    across(c(Takeaways_30, Giveaways_30, Entries_30, Exits_30),
+           ~ tidyr::replace_na(.x, 0L)),
+    Opponent = factor(Opponent),
+    Player = factor(Player),
+    Period_Group = factor(if_else(Period_Num >= 3, "3rd/OT",
+                                  as.character(Period_Num)),
+                          levels = c("1", "2", "3rd/OT")),
+    Situation_Group = case_when(
+      Situation %in% c("5v5", "4v4", "EV") ~ "Even Strength",
+      Situation %in% c("5v4", "5v3", "PP") ~ "Power Play",
+      Situation %in% c("4v5", "3v5", "3v4", "PK") ~ "Penalty Kill",
+      TRUE ~ "Other/Unknown"
+    ),
+    Situation_Group = factor(Situation_Group,
+                             levels = c("Even Strength", "Power Play",
+                                        "Penalty Kill", "Other/Unknown")),
+    Situation_Group = droplevels(Situation_Group),
+    Any_Entry = as.integer(Entries_30 > 0),
+    Entries_Squared = Entries_30^2
+  )
+
+# Fail visibly if import/parsing fails; do not quietly submit all-zero predictors.
+stopifnot(nrow(hockey_raw) == 3981, nrow(shots_all) == 628,
+          nrow(shot_model) == 561,
+          sum(shot_model$High_Danger) == 86,
+          n_distinct(shot_model$Game) == 10)
+stopifnot(sum(shot_model$Takeaways_30 + shot_model$Giveaways_30 +
+              shot_model$Entries_30 + shot_model$Exits_30) > 0)
+
+shot_model %>%
+  summarise(Shots = n(), High_Danger = sum(High_Danger),
+            High_Danger_Rate = mean(High_Danger), Games = n_distinct(Game),
+            Shots_with_Takeaway = sum(Takeaways_30 > 0),
+            Shots_with_Giveaway = sum(Giveaways_30 > 0),
+            Shots_with_Entry = sum(Entries_30 > 0)) %>%
+  kable(digits = 3, caption = "Final model dataset")
+```
+
+## Variable Types and Design Matrix
+
+The response is binary; `Takeaways_30`, `Giveaways_30`, `Entries_30`, and `Exits_30` are discrete numeric counts. Candidate categorical variables include opponent, shooter, period, and game situation. Some categories were excluded from the primary predictive model because certain players or opponents were not observed in every training fold; the selected model uses period and game situation. The design matrix represents categories with 0/1 indicator columns, while the outcome is kept separately.
+
+```{r show-design-matrix}
+initial_formula <- High_Danger ~ Takeaways_30 + Giveaways_30 +
+  Entries_30 + Exits_30 + Situation_Group + Period_Group
+initial_model <- glm(initial_formula, family = binomial, data = shot_model)
+X <- model.matrix(initial_model)
+cat("Design matrix dimensions:", paste(dim(X), collapse = " x "), "\n")
+# Display varied rows rather than just six rows full of zeros.
+interesting_rows <- which(rowSums(X[, -1, drop=FALSE] != 0) > 0)
+kable(head(X[interesting_rows, , drop=FALSE], 6), digits = 0,
+      caption = "Selected rows of the actual design matrix; response stored separately")
+```
+
+# Exploratory Results
+
+These first three figures deliberately follow the required order: response distribution, distribution of an important predictor, and association between response and predictor. The fourth explores game situation.
+
+## 1. Distribution of Shot Danger (Original Blue and Red)
+
+```{r plot-response, fig.width=7.5, fig.height=4.5}
+response_counts <- shot_model %>%
+  mutate(Danger_Class = if_else(High_Danger == 1,
+                                "High danger (A/A+)", "Lower danger (B/C)")) %>%
+  count(Danger_Class)
+
+ggplot(response_counts, aes(x = Danger_Class, y = n, fill = Danger_Class)) +
+  geom_col(width = 0.58) +
+  geom_text(aes(label = n), vjust = -0.4, size = 5) +
+  scale_fill_manual(values = c("High danger (A/A+)" = color_high,
+                               "Lower danger (B/C)" = color_low)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "How Often Are CU Shots High Danger?",
+       subtitle = "86 of 561 shots (15.3%) were rated A or A+",
+       x = NULL, y = "Number of shots") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none", plot.title = element_text(face = "bold"))
+```
+
+High-danger shots are relatively rare (86 of 561, or 15.3%). Because the groups are imbalanced, overall classification accuracy alone would be misleading: a model predicting every shot as lower danger would be correct most of the time.
+
+## 2. Distribution of Recent Zone Entries (Pink)
+
+```{r plot-entry-distribution}
+ggplot(shot_model, aes(x = factor(Entries_30))) +
+  geom_bar(fill = pink, width = 0.6) +
+  labs(title = "Zone Entries in the 30 Seconds Before a Shot",
+       x = "Number of recorded zone entries", y = "Number of shots") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Many shots have no recorded CU zone entry within the 30-second window. This does not imply that they occurred without any earlier zone entry; an entry might have happened earlier than the selected window.
+
+## 3. Shot Danger and Recent Zone Entries (Pink)
+
+```{r plot-entry-association}
+entry_rates <- shot_model %>%
+  group_by(Entries_30) %>%
+  summarise(Shots = n(), High_Danger_Rate = mean(High_Danger),
+            .groups = "drop")
+
+ggplot(entry_rates, aes(x = Entries_30, y = High_Danger_Rate)) +
+  geom_line(color = pink_dark, linewidth = 1) +
+  geom_point(aes(size = Shots), color = pink, alpha = 0.9) +
+  scale_x_continuous(breaks = sort(unique(entry_rates$Entries_30))) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                     limits = c(0, max(entry_rates$High_Danger_Rate) + 0.045)) +
+  labs(title = "Do More Recent Zone Entries Mean More Dangerous Shots?",
+       subtitle = "Observed percentages; small groups are less reliable",
+       x = "Recorded zone entries in prior 30 seconds",
+       y = "High-danger shot rate", size = "Shot count") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+kable(entry_rates, digits = 3, caption = "Shot-danger rates by entry count")
+```
+
+The observed high-danger rate is slightly lower among shots with more recorded preceding entries, but this is a descriptive association, **not evidence that zone entries cause worse shots**. The groups with multiple preceding entries are small.
+
+## 4. Shot Danger by Game Situation (Pink)
+
+```{r plot-situation}
+situation_rates <- shot_model %>%
+  group_by(Situation_Group) %>%
+  summarise(Shots = n(), High_Danger = sum(High_Danger),
+            Rate = mean(High_Danger), .groups = "drop")
+
+ggplot(situation_rates, aes(x = Situation_Group, y = Rate)) +
+  geom_col(fill = pink, width = 0.62) +
+  geom_text(aes(label = scales::percent(Rate, accuracy = 0.1)),
+            vjust = -0.35, color = pink_dark, size = 4) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                     expand = expansion(mult = c(0, 0.2))) +
+  labs(title = "High-Danger Shots Across Game Situations",
+       subtitle = "Descriptive rates, not proof of a causal effect",
+       x = NULL, y = "High-danger shot rate") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+kable(situation_rates, digits = 3)
+```
+
+Even-strength shots have a somewhat higher observed high-danger rate than power-play or penalty-kill shots in this dataset, but the penalty-kill sample is particularly small. Any apparent difference should be interpreted cautiously.
+
+# Model Fitting and Selection
+
+## Logistic Regression and Assumptions
+
+Logistic regression is appropriate because the response has two categories. It models the probability of a high-danger shot using a linear combination of predictors on the *log-odds* scale. Key considerations are a correctly specified relationship on that scale, reasonably independent observations, limited severe multicollinearity, and no single observation dominating the fit. Shots within the same game may be correlated, which is one reason evaluation is performed by holding out entire games. Logistic regression **does not require normally distributed residuals**.
+
+## Candidate Models, Higher-Order Terms, and Interactions
+
+The null model estimates the overall high-danger frequency. The reduced model uses four puck-management counts. The initial model adds period and situation. Two additional candidates test a nonlinear effect (`Entries_Squared`) and whether the zone-entry relationship depends on game situation (`Entries_30:Situation_Group`). For model comparison, the same 561 observations are used in every model. We compare AIC and BIC, which penalize unnecessary complexity; smaller values are preferred.
+
+```{r candidate-models}
+null_model <- glm(High_Danger ~ 1, data = shot_model, family = binomial)
+reduced_model <- glm(
+  High_Danger ~ Takeaways_30 + Giveaways_30 + Entries_30 + Exits_30,
+  data = shot_model, family = binomial
+)
+# initial_model was defined in the design-matrix section.
+quadratic_model <- glm(update(initial_formula, . ~ . + Entries_Squared),
+                       data = shot_model, family = binomial)
+interaction_model <- glm(update(initial_formula,
+                                 . ~ . + Entries_30:Situation_Group),
+                         data = shot_model, family = binomial)
+
+candidate_models <- list(
+  Null = null_model,
+  Reduced = reduced_model,
+  Initial = initial_model,
+  Quadratic = quadratic_model,
+  Interaction = interaction_model
+)
+
+model_comparison <- tibble(
+  Model = names(candidate_models),
+  AIC = vapply(candidate_models, AIC, numeric(1)),
+  BIC = vapply(candidate_models, BIC, numeric(1))
+) %>% arrange(AIC)
+kable(model_comparison, digits = 3,
+      caption = "Candidate model comparisons (lower AIC/BIC is better)")
+summary(initial_model)
+```
+
+## 5. Variable Selection Graphic (Pink)
+
+```{r plot-model-selection}
+model_comparison_long <- model_comparison %>%
+  pivot_longer(c(AIC, BIC), names_to = "Criterion", values_to = "Value")
+
+ggplot(model_comparison_long,
+       aes(x = reorder(Model, Value), y = Value, fill = Criterion)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
+  coord_flip() +
+  scale_fill_manual(values = c("AIC" = pink_dark, "BIC" = pink_light)) +
+  labs(title = "Model Comparison: Simpler Models Fit Best",
+       subtitle = "AIC and BIC penalize additional model complexity",
+       x = NULL, y = "Information criterion (lower is better)") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+The null model has the smallest AIC and BIC. Adding extra variables or complex terms did not improve overall fit enough to overcome the complexity penalty. The quadratic and interaction candidates were evaluated rather than assumed to be useful.
+
+# Predictive Diagnostics
+
+## 6. Deviance Residuals (Pink)
+
+```{r plot-residuals}
+diagnostic_data <- tibble(
+  Fitted = fitted(initial_model),
+  Deviance_Residual = residuals(initial_model, type = "deviance"),
+  Leverage = hatvalues(initial_model),
+  Cooks_Distance = cooks.distance(initial_model)
+)
+
+ggplot(diagnostic_data, aes(x = Fitted, y = Deviance_Residual)) +
+  geom_point(color = pink, alpha = 0.52, size = 1.8) +
+  geom_hline(yintercept = 0, color = "gray50", linetype = "dashed") +
+  labs(title = "Initial Model: Deviance Residuals",
+       x = "Predicted high-danger probability", y = "Deviance residual") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Two bands are expected when the outcome is binary; they do not by themselves invalidate logistic regression. Positive residuals correspond to high-danger shots that the model assigned relatively low probabilities. The overall weak predictive performance motivates cautious interpretation.
+
+## 7. Leverage and Influential Observations (Pink)
+
+```{r plot-influence}
+influence_cutoff <- 4 / nrow(shot_model)
+
+ggplot(diagnostic_data, aes(x = Leverage, y = Cooks_Distance)) +
+  geom_point(color = pink, alpha = 0.7) +
+  geom_hline(yintercept = influence_cutoff, color = "gray50",
+             linetype = "dashed") +
+  labs(title = "Leverage and Cook's Distance",
+       subtitle = "Dashed line: exploratory 4/n Cook's distance screening threshold",
+       x = "Leverage", y = "Cook's distance") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+cat("Observations above 4/n Cook's distance:",
+    sum(diagnostic_data$Cooks_Distance > influence_cutoff, na.rm = TRUE), "\n")
+cat("Highest Cook's distance:", max(diagnostic_data$Cooks_Distance), "\n")
+```
+
+The screening threshold identifies observations worth examining; it is not an automatic deletion rule. Some high-danger shots are necessarily unusual because high danger is uncommon. We retain observations because there is no independent evidence that these are recording errors; deleting them simply to improve fit would bias the analysis.
+
+## Multicollinearity
+
+```{r vif-check}
+# With multi-level factors, car::vif returns GVIF and an adjusted GVIF measure.
+vif_table <- car::vif(initial_model)
+print(vif_table)
+```
+
+The adjusted VIF measures are close to 1, indicating no substantial multicollinearity among the included predictors. No variables were removed solely on the basis of VIF.
+
+# Leave-One-Game-Out Cross-Validation
+
+The primary validation method is **leave-one-game-out cross-validation (LOGO-CV)**. Each time, nine games train the model and the remaining game is evaluated, repeating until every game has been held out. This is a stricter test of generalizing to an unseen game than randomly splitting individual shots. The primary metric is ROC AUC, which assesses ranking of high-danger versus lower-danger shots; 0.50 indicates chance-level discrimination. We also report the **Brier score**, which measures squared probability error (lower is better). No model is retrained on the held-out game before predicting it.
+
+## Cross-Validated Predictions
+
+```{r cv-predictions}
+cv_formulas <- list(
+  Null = formula(null_model),
+  Reduced = formula(reduced_model),
+  Initial = formula(initial_model)
+)
+
+games <- unique(shot_model$Game)
+cv_predictions <- purrr::imap_dfr(cv_formulas, function(model_formula, model_name) {
+  purrr::map_dfr(games, function(held_out_game) {
+    train <- shot_model %>% filter(Game != held_out_game)
+    test <- shot_model %>% filter(Game == held_out_game)
+    fit <- glm(model_formula, family = binomial, data = train)
+    tibble(
+      Model = model_name,
+      Game = held_out_game,
+      Actual = test$High_Danger,
+      Probability = as.numeric(predict(fit, newdata = test, type = "response"))
+    )
+  })
+})
+
+stopifnot(nrow(cv_predictions) == nrow(shot_model) * length(cv_formulas))
+stopifnot(!anyNA(cv_predictions$Probability))
+
+cv_results <- cv_predictions %>%
+  group_by(Model) %>%
+  summarise(
+    AUC = as.numeric(pROC::auc(pROC::roc(Actual, Probability,
+                  levels = c(0, 1), direction = "<", quiet = TRUE))),
+    Brier = mean((Actual - Probability)^2),
+    .groups = "drop"
+  ) %>% arrange(desc(AUC))
+kable(cv_results, digits = 3,
+      caption = "Out-of-game prediction results")
+```
+
+## 8. Cross-Validated AUC (Pink)
+
+```{r plot-cv-auc}
+ggplot(cv_results, aes(x = reorder(Model, AUC), y = AUC)) +
+  geom_col(fill = pink, width = 0.58) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray45") +
+  geom_text(aes(label = sprintf("%.3f", AUC)),
+            hjust = -0.2, color = pink_dark, size = 4.5) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 0.7),
+                     expand = expansion(mult = c(0, 0.04))) +
+  labs(title = "Predicting Shot Danger in Unseen Games",
+       subtitle = "ROC AUC from leave-one-game-out cross-validation",
+       x = NULL, y = "ROC AUC (0.50 = chance)") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Both the initial and reduced models have AUC near 0.50, so neither reliably ranks high-danger shots above lower-danger shots in games left out of training. The null model can have a pooled AUC below 0.50 because its predicted overall rate varies across training folds; that pooled value should not be interpreted as an individual-shot discrimination model.
+
+## 9. Cross-Validated Probability Error (Pink)
+
+```{r plot-cv-brier}
+ggplot(cv_results, aes(x = reorder(Model, Brier), y = Brier)) +
+  geom_col(fill = pink, width = 0.58) +
+  geom_text(aes(label = sprintf("%.3f", Brier)),
+            hjust = -0.2, color = pink_dark, size = 4.5) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 0.17),
+                     expand = expansion(mult = c(0, 0.03))) +
+  labs(title = "Probability Error on Unseen Games",
+       subtitle = "Brier score: lower is better",
+       x = NULL, y = "Mean squared probability error") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+The Brier scores differ only slightly across models, with the null baseline performing marginally best. This supports the conclusion that extra event-count predictors add little predictive value here.
+
+## 10. Cross-Validated ROC Curves (Pink)
+
+```{r plot-roc, fig.width=7, fig.height=6}
+roc_points <- cv_predictions %>%
+  group_by(Model) %>%
+  group_modify(~ {
+    r <- pROC::roc(.x$Actual, .x$Probability,
+                   levels = c(0, 1), direction = "<", quiet = TRUE)
+    tibble(FPR = 1 - r$specificities, TPR = r$sensitivities)
+  }) %>% ungroup()
+
+ggplot(roc_points, aes(x = FPR, y = TPR, color = Model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(slope = 1, intercept = 0, color = "gray50",
+              linetype = "dashed") +
+  scale_color_manual(values = c("Initial" = pink_dark,
+                                "Reduced" = pink, "Null" = pink_light)) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(title = "ROC Curves on Held-Out Games",
+       subtitle = "Dashed diagonal represents chance-level ranking",
+       x = "False positive rate", y = "True positive rate") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+The initial and reduced curves remain close to the diagonal. This confirms that the model has limited discrimination, rather than a reliable prediction signal.
+
+# Final Presentation-Quality Results
+
+The following final visualizations emphasize the hockey interpretation and the main quantitative result. They use the same cleaned observations as the analyses above, without re-fitting models or changing the underlying data.
+
+## Final Plot A. Shot Danger by Game Situation
+
+```{r final-situation, fig.width=8, fig.height=5}
+ggplot(situation_rates, aes(x = reorder(Situation_Group, Rate), y = Rate)) +
+  geom_col(fill = pink, width = 0.56) +
+  geom_text(aes(label = paste0(scales::percent(Rate, accuracy = 0.1),
+                               " (n=", Shots, ")")),
+            hjust = -0.04, color = pink_dark, size = 4) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                     limits = c(0, 0.23)) +
+  labs(title = "How Shot Danger Varies by Game Situation",
+       subtitle = "CU Men's D2 Hockey | 561 timed shots",
+       x = NULL, y = "High-danger shot rate") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+## Final Plot B. Do More Predictors Improve Predictions?
+
+```{r final-performance, fig.width=8, fig.height=5}
+ggplot(cv_results, aes(x = reorder(Model, Brier), y = Brier)) +
+  geom_col(fill = pink, width = 0.6) +
+  geom_text(aes(label = sprintf("%.3f", Brier)),
+            hjust = -0.12, color = pink_dark, size = 5) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 0.165)) +
+  labs(title = "More Predictors Did Not Improve Prediction Error",
+       subtitle = "Leave-one-game-out validation | Lower Brier scores are better",
+       x = NULL, y = "Brier score") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+# Conclusion (Plain English)
+
+My main goal was to find out whether the actions leading up to a shot could help predict how dangerous that shot would be for CU Men's Division 2 Hockey. I looked at takeaways, giveaways, zone entries, and zone exits recorded during the 30 seconds before each shot, along with the period and game situation. After cleaning the original game-event records, I ended up with 561 usable shots from 10 games. Only 86 of these shots were classified as high danger, so I knew that predicting the less common outcome might be challenging.
+
+I tested several logistic regression models, including simpler versions and models with more game information. I also explored whether a curved relationship or an interaction could explain the results better. Unfortunately, the models did not predict shot danger reliably on games they had not seen before. The initial model had an AUC of about 0.475, close to chance, and a model that simply predicted the overall high-danger rate had the lowest prediction error. None of the individual predictors in the initial model provided convincing statistical evidence of an association after adjustment for the others.
+
+Even though the predictions were not strong, the project helped me understand what my dataset was missing. Counting how many times CU entered a zone or gained possession does not tell the whole story of how a scoring opportunity develops. It matters where players are located, how the puck moves, and who is on the ice. My data also had incomplete or unreliable timestamps, and I could not match specific forward-line combinations to individual shots. Next, I would collect more games, improve the consistency of event tracking, and incorporate shot locations, passing sequences, and shift-level player information. My main conclusion is that **the context of a play matters more than simply counting the events before it**.
+
+# Reproducibility and AI-Assisted Feature Engineering
+
+The code uses recorded game events, not simulated data. Generative AI was used as a programming assistant to help plan and debug feature engineering and R code, including (paraphrased prompts): "How can I count takeaways, giveaways, zone entries, and zone exits in the 30 seconds before each shot when the hockey clock counts down?"; "How can I convert character `MM:SS` timestamps into seconds without losing event times?"; and "How can I compare logistic regression models with leave-one-game-out cross-validation, AIC/BIC, diagnostics, and AUC?" The code and interpretations were organized around the actual dataset. The analysis is observational and should not be interpreted as evidence of causation.
+
+```{r session-information}
+sessionInfo()
+```
